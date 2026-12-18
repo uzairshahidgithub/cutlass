@@ -237,6 +237,9 @@ pub struct ViewState {
     cloud_key: Option<String>,
     /// The models the local runner listed when asked, or why it did not.
     local_models: Option<Result<Vec<String>, String>>,
+    /// What the Connect buttons for other agents said, and whether their
+    /// configs were checked while the settings window is open.
+    mcp_connect: crate::mcp_install::ConnectState,
     /// A settings change waiting for the user to allow what it turns on.
     approval: Option<Approval>,
     /// The Linkage settings dialog is open, with the kinds as ticked so far.
@@ -389,6 +392,7 @@ impl Default for ViewState {
             notes: None,
             cloud_key: None,
             local_models: None,
+            mcp_connect: crate::mcp_install::ConnectState::default(),
             approval: None,
             linkage_kinds: None,
             transcribe_with: None,
@@ -2087,15 +2091,15 @@ fn settings_window(
                         let key = view.cloud_key.get_or_insert_with(|| {
                             crate::cloud::key(&crate::cloud::keys_file(), &provider)
                         });
-                        let (notes_changed, key_changed) = assistant_settings(
-                            ui,
-                            &mut settings,
-                            &mut view.server_args,
+                        let fields = AssistantFields {
+                            server_args: &mut view.server_args,
                             notes,
                             key,
-                            &mut view.local_models,
-                            &mut add_folder,
-                        );
+                            local_models: &mut view.local_models,
+                            connect: &mut view.mcp_connect,
+                        };
+                        let (notes_changed, key_changed) =
+                            assistant_settings(ui, &mut settings, fields, &mut add_folder);
                         if key_changed
                             && let Err(error) =
                                 crate::cloud::set_key(&crate::cloud::keys_file(), &provider, key)
@@ -2203,6 +2207,7 @@ fn settings_window(
         view.notes = None;
         view.cloud_key = None;
         view.local_models = None;
+        view.mcp_connect.clear();
     }
 }
 
@@ -2393,17 +2398,31 @@ fn voice_model_dialog(shell: &mut Shell, ui: &mut Ui) {
     }
 }
 
+/// The parts of `ViewState` the Assistant page holds while the settings
+/// window is open, grouped so the page takes one argument for them.
+struct AssistantFields<'a> {
+    server_args: &'a mut std::collections::HashMap<usize, String>,
+    notes: &'a mut String,
+    key: &'a mut String,
+    local_models: &'a mut Option<Result<Vec<String>, String>>,
+    connect: &'a mut crate::mcp_install::ConnectState,
+}
+
 /// The assistant's model and sandbox switches, its step cap and memory, its
 /// MCP servers and its skill folders.
 fn assistant_settings(
     ui: &mut Ui,
     settings: &mut cutlass_settings::Settings,
-    server_args: &mut std::collections::HashMap<usize, String>,
-    notes: &mut String,
-    key: &mut String,
-    local_models: &mut Option<Result<Vec<String>, String>>,
+    fields: AssistantFields<'_>,
     add_folder: &mut bool,
 ) -> (bool, bool) {
+    let AssistantFields {
+        server_args,
+        notes,
+        key,
+        local_models,
+        connect,
+    } = fields;
     use cutlass_settings::McpServer;
     settings_heading(ui, "Model");
     ui.add(ui::Check::new(&mut settings.model.local, "Local model"));
@@ -2525,6 +2544,134 @@ fn assistant_settings(
         ui.add(egui::DragValue::new(&mut settings.step_cap).range(1..=1000));
     });
     settings_heading(ui, "MCP servers");
+    // External AI editors driving Cutlass via `cutlass mcp` + auto-installed
+    // `cutlass-editor` skill. Separate from the server rows below, which are
+    // external tools Cutlass calls itself.
+    connect.check();
+    let ready = connect.ready_count();
+    let total = crate::mcp_install::Client::ALL.len();
+    row_with_trail(
+        ui,
+        |ui| {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "Drive Cutlass from AI editors ({ready}/{total} ready)"
+                    ))
+                    .size(12.0)
+                    .color(tokens::TEXT),
+                )
+                .truncate(),
+            );
+        },
+        |ui| {
+            let label = if ready == total {
+                "Sync all"
+            } else {
+                "Connect all"
+            };
+            let button = if ready == total {
+                ui::Button::new(label)
+            } else {
+                ui::Button::primary(label)
+            };
+            if ui
+                .add(button.text_size(12.0))
+                .on_hover_text(
+                    "Register cutlass mcp and install the cutlass-editor skill in Antigravity / IDE, Claude Code, OpenCode, and ChatGPT Codex.",
+                )
+                .clicked()
+            {
+                connect.connect_all();
+            }
+        },
+    );
+    ui.add_space(4.0);
+    for client in crate::mcp_install::Client::ALL {
+        let status = connect.status(client);
+        let dot_color = if status.error.is_some() {
+            tokens::CLOSE
+        } else if status.ready() {
+            tokens::EXPORT
+        } else if status.any_installed() {
+            Color32::from_rgb(0xf5, 0x9e, 0x0b)
+        } else {
+            tokens::FAINT
+        };
+        let status_color = if status.error.is_some() {
+            tokens::CLOSE
+        } else if status.ready() {
+            tokens::MUTED
+        } else {
+            tokens::FAINT
+        };
+        let tip = format!(
+            "MCP config: {}\nSkill: {}",
+            client.config_hint(),
+            client.skill_hint()
+        );
+        ui::Surface::inset().show(ui, |ui| {
+            row_with_trail(
+                ui,
+                |ui| {
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(12.0), Sense::hover());
+                    ui.painter()
+                        .circle_filled(dot_rect.center(), 3.5, dot_color);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(client.name()).size(12.0).color(tokens::TEXT),
+                            )
+                            .truncate(),
+                        )
+                        .on_hover_text(&tip);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(status.summary())
+                                    .size(11.0)
+                                    .color(status_color),
+                            )
+                            .wrap(),
+                        )
+                        .on_hover_text(&tip);
+                    });
+                },
+                |ui| {
+                    if ui
+                        .add(ui::Button::new(status.action_label()).text_size(12.0))
+                        .on_hover_text(&tip)
+                        .clicked()
+                    {
+                        connect.connect(client);
+                    }
+                    if status.any_installed()
+                        && ui
+                            .add(ui::Button::ghost("Remove").text_size(11.0))
+                            .on_hover_text(format!(
+                                "Remove the cutlass MCP entry and cutlass-editor skill from {}.",
+                                client.name()
+                            ))
+                            .clicked()
+                    {
+                        connect.disconnect(client);
+                    }
+                },
+            );
+        });
+        ui.add_space(4.0);
+    }
+    settings_hint(
+        ui,
+        "One click writes a local cutlass mcp entry and installs the cutlass-editor skill into the agent's own config so it can edit timelines, check frames, and reuse Cutlass skills from a prompt. Nothing is uploaded.",
+    );
+    ui.add_space(SETTINGS_GAP);
+    ui.add(egui::Label::new(
+        RichText::new("Servers Cutlass calls")
+            .size(12.0)
+            .color(tokens::MUTED),
+    ));
+    ui.add_space(4.0);
     let mut remove = None;
     for (index, server) in settings.mcp_servers.iter_mut().enumerate() {
         ui.push_id(("server", index), |ui| {
